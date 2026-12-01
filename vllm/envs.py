@@ -207,6 +207,11 @@ if TYPE_CHECKING:
     VLLM_HIPPIHX: bool = False
     VLLM_HIPPIHX_LIB: str | None = None
     VLLM_HIPPIHX_CODE_OBJECT: str | None = None
+    # Opt-in ROCm-less / direct-dispatch backend study ("off" by default).
+    # Valid: "off", "hsaco", "hsa", "kfd".
+    VLLM_RDNA_DIRECT_BACKEND: str = "off"
+    VLLM_RDNA_DIRECT_HSACO_DIR: str | None = None
+    VLLM_RDNA_DIRECT_LIB_DIR: str | None = None
     VLLM_RDNA_AR: str = "0"
     VLLM_RDNA_AR_HIER: str = "auto"
     VLLM_RDNA_TP_DBO: bool = False
@@ -1639,6 +1644,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HIPPIHX": lambda: os.getenv("VLLM_HIPPIHX", "0") == "1",
     "VLLM_HIPPIHX_LIB": lambda: os.getenv("VLLM_HIPPIHX_LIB"),
     "VLLM_HIPPIHX_CODE_OBJECT": lambda: os.getenv("VLLM_HIPPIHX_CODE_OBJECT"),
+    # Opt-in ROCm-less / direct-dispatch backend ("off" preserves default).
+    "VLLM_RDNA_DIRECT_BACKEND": env_with_choices(
+        "VLLM_RDNA_DIRECT_BACKEND",
+        "off",
+        ["off", "hsaco", "hsa", "kfd"],
+        case_sensitive=False,
+    ),
+    "VLLM_RDNA_DIRECT_HSACO_DIR": lambda: os.getenv("VLLM_RDNA_DIRECT_HSACO_DIR"),
+    "VLLM_RDNA_DIRECT_LIB_DIR": lambda: os.getenv("VLLM_RDNA_DIRECT_LIB_DIR"),
     # gfx10x push one-shot all-reduce for messages up to
     # min(VLLM_RDNA_AR_MAX_KB, VLLM_RDNA_AR_ONESHOT_KB), both default 64 KiB;
     # larger messages use RCCL (two-shot was removed). fp16, bf16, and fp32.

@@ -11,6 +11,7 @@ members = [
     "src/metrics",
     "src/mock-engine",
     "src/parser",
+    "src/rdna-kfd",
     "src/server",
     "src/text",
     "src/tokenizer",

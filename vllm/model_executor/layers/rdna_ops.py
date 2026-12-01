@@ -136,13 +136,20 @@ def _rdna_dense_gemm(
         calib.observe(key, x2)
         z = calib.shift_for(key, weight_i8.device)
         b = calib.bias_for(key, weight_i8, scale, bias, torch.float16)
+        asym_flag = _W8A8_ASYM and colsum is not None
+        if os.environ.get("VLLM_RDNA_DIRECT_BACKEND", "off").lower() != "off":
+            from vllm.rdna_direct import try_gemm_w8a8_i8
+
+            direct_out = try_gemm_w8a8_i8(x2, weight_i8, scale, b, colsum, asym_flag, z)
+            if direct_out is not None:
+                return direct_out.reshape(*x.shape[:-1], weight_i8.shape[0])
         out = ops.gemm_w8a8_i8_rdna2(
             x2,
             weight_i8,
             scale,
             b,
             w_colsum=colsum,
-            asym=_W8A8_ASYM and colsum is not None,
+            asym=asym_flag,
             shift=z,
         )
         return out.reshape(*x.shape[:-1], weight_i8.shape[0])
