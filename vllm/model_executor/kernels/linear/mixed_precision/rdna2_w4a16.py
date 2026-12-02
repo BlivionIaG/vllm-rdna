@@ -342,6 +342,12 @@ def _rdna2_awq_w8a8_only_gemm(
     m = x_2d.size(0)
     x_c = x_2d.contiguous()
     if 0 < m <= _awq_w8a8_decode_max():
+        if os.environ.get("VLLM_RDNA_DIRECT_BACKEND", "off").lower() != "off":
+            from vllm.rdna_direct import try_gemv_i8
+
+            direct_out = try_gemv_i8(x_c, w_i8, w_i8_scale, bias)
+            if direct_out is not None:
+                return direct_out
         return ops.gemv_i8_rdna2(x_c, w_i8, w_i8_scale, bias)
     if m >= _awq_w8a8_prefill_min():
         return ops.gemm_w8a8_i8_rdna2(

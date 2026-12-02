@@ -254,5 +254,11 @@ def apply(layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None):
     from vllm import _custom_ops as ops
 
     x_view = x.reshape(-1, x.size(-1)).contiguous()
+    if os.environ.get("VLLM_RDNA_DIRECT_BACKEND", "off").lower() != "off":
+        from vllm.rdna_direct import try_gemv_i8
+
+        direct_out = try_gemv_i8(x_view, w8, layer.weight_i8_scale, bias)
+        if direct_out is not None:
+            return direct_out.reshape(*x.shape[:-1], w8.shape[0])
     out = ops.gemv_i8_rdna2(x_view, w8, layer.weight_i8_scale, bias)
     return out.reshape(*x.shape[:-1], w8.shape[0])

@@ -499,6 +499,12 @@ def rocm_unquantized_gemm_impl(
         and (bias is None or bias.is_contiguous())
     ):
         x_view = x.reshape(-1, k).contiguous()
+        if os.environ.get("VLLM_RDNA_DIRECT_BACKEND", "off").lower() != "off":
+            from vllm.rdna_direct import try_gemv_f16
+
+            direct_out = try_gemv_f16(x_view, weight, bias)
+            if direct_out is not None:
+                return direct_out.reshape(*x.shape[:-1], m)
         out = ops.gemv_f16_rdna2(x_view, weight, bias)
         return out.reshape(*x.shape[:-1], m)
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Track 2 (Plan item 3): Direct HSA AQL Queue Step Dispatcher.
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+// Track 2 (Plan item 3): Direct HSA AQL Queue Step Dispatcher + Batched Queue.
 // Dynamically opens libhsa-runtime64.so via dlopen (zero libamdhip64, zero
 // librocblas, zero librccl, zero libtorch linked).
 //
@@ -65,6 +66,24 @@ typedef hsa_status_t (*fn_hsa_amd_agents_allow_access_t)(uint32_t,
                                                          const uint32_t*,
                                                          const void*);
 
+typedef struct {
+  char* path;
+  hsa_executable_t exec;
+} HsaExecEntry;
+
+typedef struct {
+  hsa_kernel_dispatch_packet_t pkt;
+  uint16_t header;
+} HsaRecordedPkt;
+
+typedef struct {
+  HsaRecordedPkt* pkts;
+  int count;
+  int cap;
+} HsaAqlPlan;
+
+#define MAX_CACHED_EXECS 64
+
 static struct {
   void* dl;
   fn_hsa_init_t init;
@@ -96,8 +115,20 @@ static struct {
   uint8_t* kernarg_ring;
   size_t kernarg_ring_size;
   size_t kernarg_ring_pos;
+  hsa_amd_memory_pool_t kernarg_pool;
+  uint8_t* plan_kernarg_pool;
+  size_t plan_kernarg_size;
+  size_t plan_kernarg_pos;
   hsa_amd_memory_pool_t vram_pool;
   int has_vram_pool;
+
+  // Batched AQL queue state & recorded plan
+  int in_batch;
+  int batch_count;
+  HsaAqlPlan* recording_plan;
+
+  HsaExecEntry execs[MAX_CACHED_EXECS];
+  int num_execs;
 } g_hsa = {0};
 
 typedef struct {
@@ -234,6 +265,7 @@ int hsa_direct_init(const char* pci_bdf_or_null) {
   }
   if (!kernarg_search.found) return -7;
 
+  g_hsa.kernarg_pool = kernarg_search.pool;
   g_hsa.kernarg_ring_size = 16u * 1024u * 1024u;
   void* ring_ptr = NULL;
   if (g_hsa.pool_alloc(kernarg_search.pool, g_hsa.kernarg_ring_size, 0,
@@ -251,35 +283,44 @@ int hsa_direct_init(const char* pci_bdf_or_null) {
     g_hsa.has_vram_pool = 1;
   }
 
+  g_hsa.in_batch = 0;
+  g_hsa.batch_count = 0;
   g_hsa.initialized = 1;
   return 0;
 }
 
-void* hsa_direct_load_hsaco(const char* hsaco_path, const char* kernel_name) {
-  if (!g_hsa.initialized && hsa_direct_init(NULL) != 0) return NULL;
+static int get_or_load_executable(const char* hsaco_path,
+                                  hsa_executable_t* out_exec) {
+  for (int i = 0; i < g_hsa.num_execs; ++i) {
+    if (strcmp(g_hsa.execs[i].path, hsaco_path) == 0) {
+      *out_exec = g_hsa.execs[i].exec;
+      return 0;
+    }
+  }
   FILE* f = fopen(hsaco_path, "rb");
-  if (!f) return NULL;
+  if (!f) return -1;
   fseek(f, 0, SEEK_END);
   long fsize = ftell(f);
   fseek(f, 0, SEEK_SET);
   if (fsize <= 0) {
     fclose(f);
-    return NULL;
+    return -1;
   }
   void* buf = malloc((size_t)fsize);
   if (!buf || fread(buf, 1, (size_t)fsize, f) != (size_t)fsize) {
     free(buf);
     fclose(f);
-    return NULL;
+    return -1;
   }
   fclose(f);
 
   hsa_code_object_reader_t reader = {0};
   hsa_status_t st = g_hsa.reader_from_mem(buf, (size_t)fsize, &reader);
   if (st != HSA_STATUS_SUCCESS) {
-    fprintf(stderr, "hsa_direct: reader_from_mem failed (%d) for %s\n", (int)st, hsaco_path);
+    fprintf(stderr, "hsa_direct: reader_from_mem failed (%d) for %s\n", (int)st,
+            hsaco_path);
     free(buf);
-    return NULL;
+    return -1;
   }
 
   hsa_profile_t profile = HSA_PROFILE_BASE;
@@ -289,25 +330,42 @@ void* hsa_direct_load_hsaco(const char* hsaco_path, const char* kernel_name) {
                              HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT, NULL,
                              &exec);
   if (st != HSA_STATUS_SUCCESS) {
-    fprintf(stderr, "hsa_direct: exec_create_alt(profile=%d) failed (%d)\n", (int)profile, (int)st);
+    fprintf(stderr, "hsa_direct: exec_create_alt(profile=%d) failed (%d)\n",
+            (int)profile, (int)st);
     g_hsa.reader_destroy(reader);
     free(buf);
-    return NULL;
+    return -1;
   }
   st = g_hsa.exec_load_agent_co(exec, g_hsa.gpu_agent, reader, NULL, NULL);
   if (st != HSA_STATUS_SUCCESS) {
-    fprintf(stderr, "hsa_direct: exec_load_agent_co failed (%d) for %s\n", (int)st, hsaco_path);
+    fprintf(stderr, "hsa_direct: exec_load_agent_co failed (%d) for %s\n",
+            (int)st, hsaco_path);
     g_hsa.reader_destroy(reader);
     free(buf);
-    return NULL;
+    return -1;
   }
   st = g_hsa.exec_freeze(exec, NULL);
   g_hsa.reader_destroy(reader);
   free(buf);
   if (st != HSA_STATUS_SUCCESS) {
-    fprintf(stderr, "hsa_direct: exec_freeze failed (%d) for %s\n", (int)st, hsaco_path);
-    return NULL;
+    fprintf(stderr, "hsa_direct: exec_freeze failed (%d) for %s\n", (int)st,
+            hsaco_path);
+    return -1;
   }
+
+  if (g_hsa.num_execs < MAX_CACHED_EXECS) {
+    g_hsa.execs[g_hsa.num_execs].path = strdup(hsaco_path);
+    g_hsa.execs[g_hsa.num_execs].exec = exec;
+    ++g_hsa.num_execs;
+  }
+  *out_exec = exec;
+  return 0;
+}
+
+void* hsa_direct_load_hsaco(const char* hsaco_path, const char* kernel_name) {
+  if (!g_hsa.initialized && hsa_direct_init(NULL) != 0) return NULL;
+  hsa_executable_t exec = {0};
+  if (get_or_load_executable(hsaco_path, &exec) != 0) return NULL;
 
   hsa_executable_symbol_t sym = {0};
   char kd_name[256];
@@ -316,7 +374,8 @@ void* hsa_direct_load_hsaco(const char* hsaco_path, const char* kernel_name) {
       HSA_STATUS_SUCCESS) {
     if (g_hsa.exec_get_sym(exec, kernel_name, &g_hsa.gpu_agent, &sym) !=
         HSA_STATUS_SUCCESS) {
-      fprintf(stderr, "hsa_direct: exec_get_sym failed for %s (%s)\n", kernel_name, hsaco_path);
+      fprintf(stderr, "hsa_direct: exec_get_sym failed for %s (%s)\n",
+              kernel_name, hsaco_path);
       return NULL;
     }
   }
@@ -336,6 +395,13 @@ void* hsa_direct_load_hsaco(const char* hsaco_path, const char* kernel_name) {
 
 static void* alloc_kernarg_slot(size_t size) {
   size_t aligned = (size + 63u) & ~(size_t)63u;
+  if (g_hsa.recording_plan != NULL && g_hsa.plan_kernarg_pool != NULL) {
+    if (g_hsa.plan_kernarg_pos + aligned <= g_hsa.plan_kernarg_size) {
+      void* p = g_hsa.plan_kernarg_pool + g_hsa.plan_kernarg_pos;
+      g_hsa.plan_kernarg_pos += aligned;
+      return p;
+    }
+  }
   if (g_hsa.kernarg_ring_pos + aligned > g_hsa.kernarg_ring_size) {
     g_hsa.kernarg_ring_pos = 0;
   }
@@ -381,6 +447,46 @@ int hsa_direct_enqueue(void* kh, uint32_t grid_blocks_x,
     *(uint16_t*)(ka + hid + 64) = dims;
   }
 
+  uint16_t dims = 1;
+  if (grid_blocks_z > 1 || block_dim_z > 1)
+    dims = 3;
+  else if (grid_blocks_y > 1 || block_dim_y > 1)
+    dims = 2;
+
+  uint16_t header = (uint16_t)HSA_PACKET_TYPE_KERNEL_DISPATCH;
+  if (barrier_bit) header |= (1u << HSA_PACKET_HEADER_BARRIER);
+  header |= (HSA_FENCE_SCOPE_AGENT << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE);
+  header |= (HSA_FENCE_SCOPE_AGENT << HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
+
+  if (g_hsa.recording_plan != NULL) {
+    HsaAqlPlan* plan = g_hsa.recording_plan;
+    if (plan->count >= plan->cap) {
+      int new_cap = plan->cap ? plan->cap * 2 : 512;
+      HsaRecordedPkt* np =
+          (HsaRecordedPkt*)realloc(plan->pkts, (size_t)new_cap * sizeof(*np));
+      if (!np) return -9;
+      plan->pkts = np;
+      plan->cap = new_cap;
+    }
+    hsa_kernel_dispatch_packet_t* rp = &plan->pkts[plan->count].pkt;
+    memset(rp, 0, sizeof(*rp));
+    rp->setup = dims;
+    rp->workgroup_size_x = (uint16_t)block_dim_x;
+    rp->workgroup_size_y = (uint16_t)block_dim_y;
+    rp->workgroup_size_z = (uint16_t)block_dim_z;
+    rp->grid_size_x = grid_blocks_x * block_dim_x;
+    rp->grid_size_y = grid_blocks_y * block_dim_y;
+    rp->grid_size_z = grid_blocks_z * block_dim_z;
+    rp->private_segment_size = k->private_segment_size;
+    rp->group_segment_size = k->group_segment_size + dynamic_lds_bytes;
+    rp->kernel_object = k->kernel_object;
+    rp->kernarg_address = ka;
+    rp->completion_signal.handle = 0;
+    plan->pkts[plan->count].header = header;
+    plan->count++;
+    return 0;
+  }
+
   const uint64_t qmask = (uint64_t)g_hsa.queue->size - 1u;
   const uint64_t idx = g_hsa.add_write_idx(g_hsa.queue, 1);
   // Wait if queue ring is full
@@ -390,12 +496,6 @@ int hsa_direct_enqueue(void* kh, uint32_t grid_blocks_x,
 
   hsa_kernel_dispatch_packet_t* pkt =
       (hsa_kernel_dispatch_packet_t*)g_hsa.queue->base_address + (idx & qmask);
-
-  uint16_t dims = 1;
-  if (grid_blocks_z > 1 || block_dim_z > 1)
-    dims = 3;
-  else if (grid_blocks_y > 1 || block_dim_y > 1)
-    dims = 2;
 
   pkt->setup = dims;
   pkt->workgroup_size_x = (uint16_t)block_dim_x;
@@ -417,11 +517,6 @@ int hsa_direct_enqueue(void* kh, uint32_t grid_blocks_x,
     pkt->completion_signal.handle = 0;
   }
 
-  uint16_t header = (uint16_t)HSA_PACKET_TYPE_KERNEL_DISPATCH;
-  if (barrier_bit) header |= (1u << HSA_PACKET_HEADER_BARRIER);
-  header |= (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE);
-  header |= (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
-
   __atomic_store_n(&pkt->header, header, __ATOMIC_RELEASE);
 
   if (ring_doorbell) {
@@ -441,6 +536,321 @@ int hsa_direct_submit_and_wait(void) {
       g_hsa.comp_signal, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX,
       HSA_WAIT_STATE_ACTIVE);
   return (v == 0) ? 0 : -2;
+}
+
+// ---------------------------------------------------------------------------
+// Whole-step / multi-op Batched AQL Queue API
+// ---------------------------------------------------------------------------
+
+int hsa_direct_batch_begin(void) {
+  if (!g_hsa.initialized) return -1;
+  g_hsa.in_batch = 1;
+  g_hsa.batch_count = 0;
+  return 0;
+}
+
+int hsa_direct_batch_pending(void) { return g_hsa.batch_count; }
+
+int hsa_direct_batch_flush(void) {
+  if (!g_hsa.initialized) return -1;
+  if (g_hsa.batch_count <= 0) {
+    g_hsa.in_batch = 0;
+    return 0;
+  }
+
+  const uint64_t qmask = (uint64_t)g_hsa.queue->size - 1u;
+  const uint64_t idx = g_hsa.add_write_idx(g_hsa.queue, 1);
+  while ((idx - g_hsa.load_read_idx(g_hsa.queue)) >= g_hsa.queue->size) {
+    __asm__ volatile("pause" ::: "memory");
+  }
+
+  hsa_barrier_and_packet_t* bp =
+      (hsa_barrier_and_packet_t*)g_hsa.queue->base_address + (idx & qmask);
+  memset(bp, 0, sizeof(*bp));
+  g_hsa.signal_store_screlease(g_hsa.comp_signal, 1);
+  bp->completion_signal = g_hsa.comp_signal;
+
+  uint16_t header = (uint16_t)HSA_PACKET_TYPE_BARRIER_AND;
+  header |= (1u << HSA_PACKET_HEADER_BARRIER);
+  header |= (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE);
+  header |= (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
+  __atomic_store_n(&bp->header, header, __ATOMIC_RELEASE);
+
+  g_hsa.signal_store_screlease(g_hsa.queue->doorbell_signal,
+                               (hsa_signal_value_t)idx);
+  hsa_signal_value_t v = g_hsa.signal_wait_scacquire(
+      g_hsa.comp_signal, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX,
+      HSA_WAIT_STATE_ACTIVE);
+
+  g_hsa.batch_count = 0;
+  g_hsa.in_batch = 0;
+  return (v == 0) ? 0 : -2;
+}
+
+int hsa_direct_batch_enqueue(void* kh, uint32_t gx, uint32_t gy, uint32_t gz,
+                             uint32_t bx, uint32_t by, uint32_t bz,
+                             uint32_t lds_bytes, const void* ka,
+                             uint32_t ka_len, int barrier_bit) {
+  if (!g_hsa.initialized) return -1;
+  // Auto-flush before filling the ring + kernarg buffer
+  if (g_hsa.batch_count >= (int)(g_hsa.queue->size - 64)) {
+    int rc = hsa_direct_batch_flush();
+    if (rc != 0) return rc;
+    g_hsa.in_batch = 1;
+  }
+  int rc = hsa_direct_enqueue(kh, gx, gy, gz, bx, by, bz, lds_bytes, ka, ka_len,
+                              0, barrier_bit, 0);
+  if (rc == 0) g_hsa.batch_count++;
+  return rc;
+}
+
+static int dispatch_respecting_batch(void* kh, uint32_t gx, uint32_t gy,
+                                     uint32_t gz, uint32_t bx, uint32_t by,
+                                     uint32_t bz, uint32_t lds_bytes,
+                                     const void* ka, uint32_t ka_len,
+                                     int barrier_bit) {
+  if (g_hsa.recording_plan != NULL) {
+    int bar = (g_hsa.recording_plan->count > 0) ? barrier_bit : 0;
+    return hsa_direct_enqueue(kh, gx, gy, gz, bx, by, bz, lds_bytes, ka, ka_len,
+                              0, bar, 0);
+  }
+  if (g_hsa.in_batch) {
+    int bar = (g_hsa.batch_count > 0) ? barrier_bit : 0;
+    return hsa_direct_batch_enqueue(kh, gx, gy, gz, bx, by, bz, lds_bytes, ka,
+                                    ka_len, bar);
+  }
+  int rc = hsa_direct_enqueue(kh, gx, gy, gz, bx, by, bz, lds_bytes, ka, ka_len,
+                              0, 0, 1);
+  if (rc != 0) return rc;
+  return hsa_direct_submit_and_wait();
+}
+
+void* hsa_direct_plan_begin(void) {
+  if (!g_hsa.initialized) return NULL;
+  if (g_hsa.plan_kernarg_pool == NULL) {
+    size_t psz = 8u * 1024u * 1024u;
+    void* p = NULL;
+    if (g_hsa.pool_alloc(g_hsa.kernarg_pool, psz, 0, &p) != HSA_STATUS_SUCCESS) {
+      return NULL;
+    }
+    g_hsa.allow_access(1, &g_hsa.gpu_agent, NULL, p);
+    g_hsa.plan_kernarg_pool = (uint8_t*)p;
+    g_hsa.plan_kernarg_size = psz;
+    g_hsa.plan_kernarg_pos = 0;
+  }
+  HsaAqlPlan* plan = (HsaAqlPlan*)calloc(1, sizeof(HsaAqlPlan));
+  if (!plan) return NULL;
+  g_hsa.recording_plan = plan;
+  return plan;
+}
+
+int hsa_direct_plan_end(void) {
+  if (!g_hsa.recording_plan) return -1;
+  int cnt = g_hsa.recording_plan->count;
+  g_hsa.recording_plan = NULL;
+  return cnt;
+}
+
+int hsa_direct_plan_replay(void* ph) {
+  HsaAqlPlan* plan = (HsaAqlPlan*)ph;
+  if (!plan || !g_hsa.initialized) return -1;
+  if (plan->count <= 0) return 0;
+
+  const uint64_t qsize = (uint64_t)g_hsa.queue->size;
+  const uint64_t qmask = qsize - 1u;
+  const int n = plan->count;
+  const uint64_t base_idx = g_hsa.add_write_idx(g_hsa.queue, (uint64_t)n + 1u);
+  while (((base_idx + (uint64_t)n) - g_hsa.load_read_idx(g_hsa.queue)) >=
+         qsize) {
+    __asm__ volatile("pause" ::: "memory");
+  }
+
+  for (int i = 0; i < n; ++i) {
+    hsa_kernel_dispatch_packet_t* dst =
+        (hsa_kernel_dispatch_packet_t*)g_hsa.queue->base_address +
+        ((base_idx + (uint64_t)i) & qmask);
+    const HsaRecordedPkt* src = &plan->pkts[i];
+    // Copy packet body (after 2-byte header) then release-store header
+    memcpy((uint8_t*)dst + 2, (const uint8_t*)&src->pkt + 2, sizeof(*dst) - 2);
+    __atomic_store_n(&dst->header, src->header, __ATOMIC_RELEASE);
+  }
+
+  const uint64_t bidx = base_idx + (uint64_t)n;
+  hsa_barrier_and_packet_t* bp =
+      (hsa_barrier_and_packet_t*)g_hsa.queue->base_address + (bidx & qmask);
+  memset(bp, 0, sizeof(*bp));
+  g_hsa.signal_store_screlease(g_hsa.comp_signal, 1);
+  bp->completion_signal = g_hsa.comp_signal;
+  uint16_t bhdr = (uint16_t)HSA_PACKET_TYPE_BARRIER_AND;
+  bhdr |= (1u << HSA_PACKET_HEADER_BARRIER);
+  bhdr |= (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE);
+  bhdr |= (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
+  __atomic_store_n(&bp->header, bhdr, __ATOMIC_RELEASE);
+
+  g_hsa.signal_store_screlease(g_hsa.queue->doorbell_signal,
+                               (hsa_signal_value_t)bidx);
+  hsa_signal_value_t v = g_hsa.signal_wait_scacquire(
+      g_hsa.comp_signal, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX,
+      HSA_WAIT_STATE_ACTIVE);
+  return (v == 0) ? 0 : -2;
+}
+
+void hsa_direct_plan_destroy(void* ph) {
+  HsaAqlPlan* plan = (HsaAqlPlan*)ph;
+  if (!plan) return;
+  free(plan->pkts);
+  free(plan);
+}
+
+// ---------------------------------------------------------------------------
+// Fast C-side kernarg packing + enqueue helpers (avoid Python struct.pack)
+// ---------------------------------------------------------------------------
+
+int hsa_direct_enqueue_gemv_i8(void* kh, uint32_t grid_x, uint32_t block_x,
+                               uint64_t x_ptr, uint64_t w_ptr,
+                               uint64_t scale_ptr, uint64_t bias_ptr,
+                               uint64_t y_ptr, int N, int K, int M) {
+  struct {
+    uint64_t x, w, scale, bias, y;
+    int32_t N, K, M;
+  } ka = {x_ptr, w_ptr, scale_ptr, bias_ptr, y_ptr, N, K, M};
+  return dispatch_respecting_batch(kh, grid_x, 1, 1, block_x, 1, 1, 0, &ka,
+                                   (uint32_t)sizeof(ka), 1);
+}
+
+int hsa_direct_enqueue_gemv_f16(void* kh, uint32_t grid_x, uint32_t block_x,
+                                uint64_t x_ptr, uint64_t w_ptr,
+                                uint64_t bias_ptr, uint64_t y_ptr, int N, int K,
+                                int M) {
+  struct {
+    uint64_t x, w, bias, y;
+    int32_t N, K, M;
+  } ka = {x_ptr, w_ptr, bias_ptr, y_ptr, N, K, M};
+  return dispatch_respecting_batch(kh, grid_x, 1, 1, block_x, 1, 1, 0, &ka,
+                                   (uint32_t)sizeof(ka), 1);
+}
+
+int hsa_direct_enqueue_rms_norm(void* kh, uint32_t grid_x, uint32_t block_x,
+                                uint64_t input_ptr, uint64_t weight_ptr,
+                                uint64_t output_ptr, int N, int64_t in_stride,
+                                float eps) {
+  struct {
+    uint64_t input, weight, output;
+    int32_t N;
+    int32_t _pad0;
+    int64_t in_stride;
+    float epsilon;
+    int32_t _pad1;
+  } ka = {input_ptr, weight_ptr, output_ptr, N, 0, in_stride, eps, 0};
+  return dispatch_respecting_batch(kh, grid_x, 1, 1, block_x, 1, 1, 0, &ka,
+                                   (uint32_t)sizeof(ka), 1);
+}
+
+int hsa_direct_enqueue_fused_add_rms_norm(void* kh, uint32_t grid_x,
+                                          uint32_t block_x, uint64_t input_ptr,
+                                          uint64_t residual_ptr,
+                                          uint64_t weight_ptr,
+                                          uint64_t output_ptr, int N,
+                                          float eps) {
+  struct {
+    uint64_t input, residual, weight, output;
+    int32_t N;
+    float epsilon;
+  } ka = {input_ptr, residual_ptr, weight_ptr, output_ptr, N, eps};
+  return dispatch_respecting_batch(kh, grid_x, 1, 1, block_x, 1, 1, 0, &ka,
+                                   (uint32_t)sizeof(ka), 1);
+}
+
+int hsa_direct_enqueue_gated_rms_norm(void* kh, uint32_t grid_x,
+                                      uint32_t block_x, uint64_t input_ptr,
+                                      uint64_t z_ptr, uint64_t weight_ptr,
+                                      uint64_t output_ptr, int N, float eps,
+                                      int act_is_sigmoid, int64_t z_tok_stride,
+                                      int heads) {
+  struct {
+    uint64_t input, z, weight, output;
+    int32_t N;
+    float epsilon;
+    int32_t act_is_sigmoid;
+    int32_t _pad0;
+    int64_t z_tok_stride;
+    int32_t heads;
+    int32_t _pad1;
+  } ka = {input_ptr,      z_ptr,   weight_ptr, output_ptr, N, eps,
+          act_is_sigmoid, 0,       z_tok_stride, heads,     0};
+  return dispatch_respecting_batch(kh, grid_x, 1, 1, block_x, 1, 1, 0, &ka,
+                                   (uint32_t)sizeof(ka), 1);
+}
+
+int hsa_direct_enqueue_mrope(void* kh, uint32_t grid_x, uint32_t block_x,
+                             uint64_t q_ptr, uint64_t k_ptr, uint64_t cos_ptr,
+                             uint64_t sin_ptr, int num_tokens, int n_qh,
+                             int n_kh, int hd, int rd, int sec_t, int sec_h,
+                             int sec_w, int is_interleaved, int is_neox_style) {
+  struct {
+    uint64_t q, k, cos, sin;
+    int32_t num_tokens, n_qh, n_kh, hd, rd, sec_t, sec_h, sec_w;
+    int32_t is_interleaved, is_neox_style;
+  } ka = {q_ptr, k_ptr, cos_ptr, sin_ptr, num_tokens, n_qh,  n_kh,
+          hd,    rd,    sec_t,   sec_h,   sec_w,      is_interleaved,
+          is_neox_style};
+  return dispatch_respecting_batch(kh, grid_x, 1, 1, block_x, 1, 1, 0, &ka,
+                                   (uint32_t)sizeof(ka), 1);
+}
+
+int hsa_direct_enqueue_moe_quant(void* kh, uint32_t grid_x, uint64_t x_ptr,
+                                 int64_t x_stride, uint64_t a_ptr,
+                                 uint64_t a_scale_ptr, uint64_t asum_ptr,
+                                 int size_m, int size_k, int group_size) {
+  struct {
+    uint64_t x;
+    int64_t x_stride;
+    uint64_t a, a_scale, asum;
+    int32_t size_m, size_k, group_size;
+    int32_t _pad0;
+  } ka = {x_ptr, x_stride, a_ptr, a_scale_ptr, asum_ptr, size_m, size_k, group_size, 0};
+  return dispatch_respecting_batch(kh, grid_x, 1, 1, 256, 1, 1, 0, &ka,
+                                   (uint32_t)sizeof(ka), 1);
+}
+
+int hsa_direct_enqueue_moe_gemm(
+    void* kh, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t block_x,
+    uint32_t lds_bytes, uint64_t a_ptr, uint64_t a_scale_ptr,
+    uint64_t a_sum_ptr, uint64_t w_ptr, uint64_t qzeros_ptr,
+    uint64_t scales_ptr, uint64_t c_ptr, uint64_t topk_weights_ptr,
+    uint64_t sorted_token_ids_ptr, uint64_t expert_ids_ptr,
+    uint64_t num_tokens_post_padded_ptr, int size_m, int size_n, int size_k,
+    int top_k, int zero_offset, int mul_topk_weight, int output_topk,
+    int k_block, int n_tile) {
+  struct {
+    uint64_t a, a_scale, a_sum, w, qzeros, scales, c, topk_weights,
+        sorted_token_ids, expert_ids, num_tokens_post_padded;
+    int32_t size_m, size_n, size_k, top_k, zero_offset, mul_topk_weight,
+        output_topk, k_block, n_tile;
+    int32_t _pad0;
+  } ka = {a_ptr,
+          a_scale_ptr,
+          a_sum_ptr,
+          w_ptr,
+          qzeros_ptr,
+          scales_ptr,
+          c_ptr,
+          topk_weights_ptr,
+          sorted_token_ids_ptr,
+          expert_ids_ptr,
+          num_tokens_post_padded_ptr,
+          size_m,
+          size_n,
+          size_k,
+          top_k,
+          zero_offset,
+          mul_topk_weight,
+          output_topk,
+          k_block,
+          n_tile,
+          0};
+  return dispatch_respecting_batch(kh, gx, gy, gz, block_x, 1, 1, lds_bytes,
+                                   &ka, (uint32_t)sizeof(ka), 1);
 }
 
 uint64_t hsa_direct_alloc_vram(size_t size) {

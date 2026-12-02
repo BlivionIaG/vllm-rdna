@@ -245,22 +245,44 @@ class RDNA2W4A16MoEExperts(FusedMoEExpertsModular):
         topk_w_buf = topk_weights.reshape(-1).float()
         empty_tw = topk_w_buf.new_empty(0)
         if w4a8:
-            ops.moe_w4a8_gemm_rdna2(
-                hidden_states,
-                w1_out,
-                w1,
-                w13_scales,
-                w13_qzeros,
-                topk_w_buf if apply_router_weight_on_input else empty_tw,
-                sorted_token_ids,
-                expert_ids,
-                num_tokens_post_padded,
-                top_k,
-                block_size_m,
-                False,
-                0,
-                False,
-            )
+            tw1 = topk_w_buf if apply_router_weight_on_input else empty_tw
+            used_direct = False
+            if os.environ.get("VLLM_RDNA_DIRECT_BACKEND", "off").lower() != "off":
+                from vllm.rdna_direct import try_moe_w4a8_gemm
+
+                used_direct = try_moe_w4a8_gemm(
+                    hidden_states,
+                    w1_out,
+                    w1,
+                    w13_scales,
+                    w13_qzeros,
+                    tw1,
+                    sorted_token_ids,
+                    expert_ids,
+                    num_tokens_post_padded,
+                    top_k,
+                    block_size_m,
+                    False,
+                    0,
+                    False,
+                )
+            if not used_direct:
+                ops.moe_w4a8_gemm_rdna2(
+                    hidden_states,
+                    w1_out,
+                    w1,
+                    w13_scales,
+                    w13_qzeros,
+                    tw1,
+                    sorted_token_ids,
+                    expert_ids,
+                    num_tokens_post_padded,
+                    top_k,
+                    block_size_m,
+                    False,
+                    0,
+                    False,
+                )
         else:
             ops.moe_gptq_gemm_rdna2(
                 hidden_states,
@@ -290,22 +312,43 @@ class RDNA2W4A16MoEExperts(FusedMoEExpertsModular):
             )
         out_buf.zero_()
         if w4a8:
-            ops.moe_w4a8_gemm_rdna2(
-                activated,
-                out_buf,
-                w2,
-                w2_scales,
-                w2_qzeros,
-                topk_w_buf,
-                sorted_token_ids,
-                expert_ids,
-                num_tokens_post_padded,
-                1,
-                block_size_m,
-                True,
-                top_k,
-                False,
-            )
+            used_direct = False
+            if os.environ.get("VLLM_RDNA_DIRECT_BACKEND", "off").lower() != "off":
+                from vllm.rdna_direct import try_moe_w4a8_gemm
+
+                used_direct = try_moe_w4a8_gemm(
+                    activated,
+                    out_buf,
+                    w2,
+                    w2_scales,
+                    w2_qzeros,
+                    topk_w_buf,
+                    sorted_token_ids,
+                    expert_ids,
+                    num_tokens_post_padded,
+                    1,
+                    block_size_m,
+                    True,
+                    top_k,
+                    False,
+                )
+            if not used_direct:
+                ops.moe_w4a8_gemm_rdna2(
+                    activated,
+                    out_buf,
+                    w2,
+                    w2_scales,
+                    w2_qzeros,
+                    topk_w_buf,
+                    sorted_token_ids,
+                    expert_ids,
+                    num_tokens_post_padded,
+                    1,
+                    block_size_m,
+                    True,
+                    top_k,
+                    False,
+                )
         else:
             ops.moe_gptq_gemm_rdna2(
                 activated,

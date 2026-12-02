@@ -127,6 +127,12 @@ def _rdna_dense_gemm(
         from vllm import _custom_ops as ops
 
         x2 = x.reshape(-1, x.size(-1)).contiguous()
+        if os.environ.get("VLLM_RDNA_DIRECT_BACKEND", "off").lower() != "off":
+            from vllm.rdna_direct import try_gemv_i8
+
+            direct_out = try_gemv_i8(x2, weight_i8, scale, bias)
+            if direct_out is not None:
+                return direct_out.reshape(*x.shape[:-1], weight_i8.shape[0])
         out = ops.gemv_i8_rdna2(x2, weight_i8, scale, bias)
         return out.reshape(*x.shape[:-1], weight_i8.shape[0])
     if _w8a8_prefill_ok(x, weight_i8) and not _w8a8_excluded(key):

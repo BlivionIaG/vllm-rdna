@@ -1454,14 +1454,23 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         ):
             n = x.size(-1)
             out = torch.empty_like(x)
-            torch.ops._rocm_C.gated_rms_norm(
-                out.view(-1, n),
-                x.view(-1, n),
-                z,
-                norm.weight.data,
-                norm.eps,
-                1 if norm.activation == "sigmoid" else 0,
-            )
+            act = 1 if norm.activation == "sigmoid" else 0
+            used_direct = False
+            if os.environ.get("VLLM_RDNA_DIRECT_BACKEND", "off").lower() != "off":
+                from vllm.rdna_direct import try_gated_rms_norm
+
+                used_direct = try_gated_rms_norm(
+                    out.view(-1, n), x.view(-1, n), z, norm.weight.data, norm.eps, act
+                )
+            if not used_direct:
+                torch.ops._rocm_C.gated_rms_norm(
+                    out.view(-1, n),
+                    x.view(-1, n),
+                    z,
+                    norm.weight.data,
+                    norm.eps,
+                    act,
+                )
             return out
         return norm(x, z)
 

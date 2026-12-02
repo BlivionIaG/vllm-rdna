@@ -543,14 +543,26 @@ class RMSNormGated(CustomOp):
             x2 = x.reshape(-1, x.shape[-1]).contiguous()
             out = torch.empty_like(x2)
             z_arg = z.reshape(-1, z.shape[-1]).contiguous()
-            torch.ops._rocm_C.gated_rms_norm(
-                out,
-                x2,
-                z_arg,
-                self.weight.data,
-                self.eps,
-                act,
-            )
+            used_direct = False
+            if (
+                os.environ.get("VLLM_RDNA_DIRECT_BACKEND", "off").lower() != "off"
+                and self.weight.data.dtype == torch.float16
+                and self.weight.data.is_contiguous()
+            ):
+                from vllm.rdna_direct import try_gated_rms_norm
+
+                used_direct = try_gated_rms_norm(
+                    out, x2, z_arg, self.weight.data, self.eps, act
+                )
+            if not used_direct:
+                torch.ops._rocm_C.gated_rms_norm(
+                    out,
+                    x2,
+                    z_arg,
+                    self.weight.data,
+                    self.eps,
+                    act,
+                )
             return out.view(x.shape)
         return self.forward_native(x, z)
 
@@ -609,7 +621,14 @@ def gemma_rms_norm(
         from vllm import _custom_ops as ops
 
         out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
-        ops.gemma_rms_norm(out.view(rows.shape), rows, weight, epsilon)
+        out_v = out.view(rows.shape)
+        used_direct = False
+        if os.environ.get("VLLM_RDNA_DIRECT_BACKEND", "off").lower() != "off":
+            from vllm.rdna_direct import try_gemma_rms_norm
+
+            used_direct = try_gemma_rms_norm(out_v, rows, weight, epsilon)
+        if not used_direct:
+            ops.gemma_rms_norm(out_v, rows, weight, epsilon)
         return out
     # Fold in x.dtype: an fp32 scale fails the vllm_c dtype-match guard and
     # silently falls back to the decomposed native path (~5 kernels/call).
@@ -710,6 +729,18 @@ def gemma_fused_add_rms_norm_inplace(
         and x.data_ptr() % 16 == 0
         and residual.data_ptr() % 16 == 0
     ):
+        if (
+            os.environ.get("VLLM_RDNA_DIRECT_BACKEND", "off").lower() != "off"
+            and x.dtype == torch.float16
+            and residual.dtype == torch.float16
+            and scale.dtype == torch.float16
+            and scale.is_contiguous()
+            and x.dim() == 2
+        ):
+            from vllm.rdna_direct import try_fused_add_rms_norm
+
+            if try_fused_add_rms_norm(x, residual, scale, epsilon):
+                return
         torch.ops._C.fused_add_rms_norm(x, residual, scale, epsilon)
         return
     out, new_residual = ir.ops.fused_add_rms_norm(x, residual, scale, epsilon)

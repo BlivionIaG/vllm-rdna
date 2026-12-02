@@ -111,6 +111,57 @@ Track 3 standalone (`/dev/kfd` via `rdna-kfd-bench`): `[256x256]x[256x256]` `gem
 | **Track 3 (`rdna-kfd-bench`, zero ROCm)** | Batched `/dev/kfd` AQL ring + 1 doorbell | **4.205 µs** | **2.83x faster** | Pure Rust userspace writing ring + MMIO doorbell |
 | **Track 3 (`rdna-kfd-bench`, zero ROCm)** | Per-dispatch MMIO doorbell + spin wait | **12.577 µs** | — | Full host-GPU-host roundtrip without ROCr (`-31%` vs Track 2 per-sync!) |
 
+### 4.6 Decode GEMV, Layernorm, GatedNorm, mRoPE & MoE W4A8 (`g=128`) Parity (`tools/rdna/rocm_less/test_direct_kernels.py`)
+
+All standalone torch-free `.hsaco` kernels in `csrc/rocm_less/kernels/{gemv_i8_direct,norm_rope_direct,moe_w4a8_g128_direct}.hip` match `torch.ops._rocm_C` **bit-for-bit (`max_abs_diff = 0.0`, `rel_l2 = 0.0`)** on `0000:d2:00.0` via both Track 1 (`libhip_direct.so`, including `torch.cuda.CUDAGraph` capture & replay) and Track 2 (`libhsa_aql_runner.so`, both single-op and `batch_scope()` multi-op AQL chaining):
+
+- `gemv_i8_w{1,2,4,8}_m{1..8}` & `gemv_i8_w{1,2,4,8}_m{12,16,24,32}_g` across `M={1,4,8,12,24}` and `N={256,512,1024,2048,6144}`: `max_abs_diff = 0.0`
+- `gemv_f16_w{1,2,4,8}_m{1..8}` & `gemv_f16_w8_m{16,24,32}_g`: `max_abs_diff = 0.0`
+- `rms_norm`, `gemma_rms_norm` (contiguous & row-strided views), `fused_add_rms_norm` (in-place residual+norm), `gated_rms_norm` (silu/sigmoid + 3D strided `z` view): `max_abs_diff = 0.0`
+- `mrope_forward_rdna2_direct` (interleaved & split/NeoX/GPT-J): `max_abs_diff = 0.0`
+- `moe_w4a8_bm{4,8}_g{32,64,128}_direct` (`use_v2_format=False` GPTQv1 & `True` AWQ): `max_abs_diff = 0.0`
+- `CUDAGraph` capture & replay of `hsaco` (`fused_add_rms_norm -> gemv_i8`) and Track 2 `hsa.batch_scope()` multi-op chain: `max_abs_diff = 0.0`
+
+### 4.7 40-Layer Decode-Step AQL Microbenchmark (`tools/rdna/rocm_less/bench_decode_step_aql.py`)
+
+Measured on `0000:d2:00.0` across 40 hybrid layers (30 GDN + 10 Full-Attn Qwen3.6-35B-A3B TP=2 shapes + `lm_head`, ~220 kernel launches/step; `max_diff = 0.0` across all modes):
+
+| Dispatch Mode | M=1 Step (ms) | M=4 Step (ms) | Notes |
+|---|---|---|---|
+| PyTorch Eager (`torch.ops._rocm_C`) | 2.469 | 2.646 | C++ pybind11 dispatcher |
+| PyTorch `CUDAGraph` (`_rocm_C`) | 1.951 | 2.243 | HIP graph replay |
+| **Track 1 (`hsaco`) Eager (`ctypes`)** | 4.039 | 4.283 | ~12 µs/op Python `ctypes` call boundary (~2.6 ms CPU overhead) |
+| **Track 1 (`hsaco`) `CUDAGraph` Replay** | **1.799** (**-7.8%**) | **2.092** (**-6.7%**) | Zero Python/`ctypes` overhead + lighter `.hsaco` module dispatch; fastest decode |
+| **Track 2 (`hsa`) Batched AQL (`ctypes`)** | 4.271 | 4.689 | Single doorbell/wait, but Python `ctypes` per-op enqueue dominates |
+| **Track 2 (`hsa`) Recorded AQL Plan Replay (`C`)** | **2.178** (**-11.7% vs eager**) | **2.471** (**-6.6% vs eager**) | `hsa_direct_plan_replay()` writes all AQL packets in C with `HSA_FENCE_SCOPE_AGENT`, 1 doorbell, 1 wait (zero HIP runtime) |
+
+### 4.8 End-to-End OpenAI Serving (`Qwen3.6-35B-A3B-GPTQ-Int4`, TP=2 `card2,card3` on `par1-cs25`)
+
+Model served via OpenAI `/v1/completions` SSE (`dtype=float16`, `--attention-backend RDNA_ATTN`, `--mamba-ssm-cache-dtype float16`, `VLLM_RDNA_DENSE_INT8=1`, `VLLM_RDNA_DENSE_INT8_ONLY=1`, `VLLM_RDNA_DENSE_W8A8_PREFILL=1`, `VLLM_RDNA2_W4A8_SDOT4=1`, `VLLM_RDNA_GEMMA_RESIDUAL_DIRECT=1`, `input_len=1024`, `output_len=128`, all runs verified `coherent_ok=True`):
+
+| Configuration (`VLLM_RDNA_DIRECT_BACKEND`) | Mode | Conc | TTFT p50 / Mean (ms) | ITL Mean / p50 / p99 (ms) | Req Prefill / Decode (tok/s) | Agg Decode (tok/s) | Peak VRAM / Host RSS (MiB) |
+|---|---|---|---|---|---|---|---|
+| `off` (default baseline) | Eager | c=1 | 246.8 / 247.2 | 47.97 / 46.39 / 61.22 | 4144.3 / 20.8 | 20.2 | 56,026 / 9,449 |
+| `hsaco` (baseline: W8A8 prefill only) | Eager | c=1 | 245.8 / 246.5 | 46.37 / 45.87 / 55.70 | 4154.5 / 21.6 | 20.9 | 56,061 / 9,436 |
+| `hsaco` (**full wired: GEMV+Norm+mRoPE+MoE+W8A8**) | Eager | c=1 | **243.3 / 244.4** | 55.57 / 55.26 / 59.80 | **4190.3** / 18.0 | 17.5 | 55,906 / **9,266** |
+| `hsa` (full wired, AQL stream sync/op) | Eager | c=1 | 408.7 / 410.1 | 66.70 / 66.53 / 84.59 | 2499.4 / 15.0 | 14.4 | 56,026 / 9,342 |
+| `off` (default baseline) | `FULL_AND_PIECEWISE` CG | c=1 | 250.1 / 250.3 | 10.01 / 9.90 / 14.40 | 4091.9 / 99.9 | 84.1 | 54,685 / 9,637 |
+| `hsaco` (baseline: W8A8 prefill only) | `FULL_AND_PIECEWISE` CG | c=1 | 248.8 / 249.3 | **9.98** / **9.88** / 13.22 | 4108.0 / **100.2** | **84.4** | 54,693 / 9,630 |
+| `hsaco` (**full wired: all direct ops in CG**) | `FULL_AND_PIECEWISE` CG | c=1 | **245.8 / 246.5** | 10.19 / 10.13 / **10.59** | **4154.1** / 98.2 | 83.1 | 54,961 / **9,421** |
+| `off` (default baseline) | Eager | c=4 | **687.2** / 667.0 | 61.95 / 59.01 / 97.11 | 1552.9 / 16.2 | 59.7 | 56,055 / 9,449 |
+| `hsaco` (baseline: W8A8 prefill only) | Eager | c=4 | 730.6 / 697.6 | **48.07 / 47.43** / 63.18 | 1494.7 / **20.8** | **75.1** | 56,133 / 9,437 |
+| `hsaco` (**full wired**) | Eager | c=4 | 691.4 / **657.6** | 57.40 / 56.70 / **60.58** | **1584.0** / 17.4 | 64.3 | 55,978 / **9,267** |
+| `hsa` (full wired, AQL stream sync/op) | Eager | c=4 | 1004.9 / 939.3 | 69.45 / 68.92 / 80.44 | 1113.7 / 14.4 | 52.4 | 56,098 / 9,342 |
+| `off` (default baseline) | `FULL_AND_PIECEWISE` CG | c=4 | 727.0 / 703.3 | **13.41 / 12.87** / 16.44 | 1493.8 / **74.8** | 212.4 | 54,762 / 9,640 |
+| `hsaco` (baseline: W8A8 prefill only) | `FULL_AND_PIECEWISE` CG | c=4 | 730.3 / 716.2 | **13.32 / 12.86 / 15.73** | 1467.8 / 75.3 | 212.2 | 54,769 / 9,634 |
+| `hsaco` (**full wired: all direct ops in CG**) | `FULL_AND_PIECEWISE` CG | c=4 | **693.6 / 648.0** | 13.47 / 13.07 / 16.17 | **1620.1** / 74.4 | **216.6** | 55,033 / **9,426** |
+
+**Key End-to-End Architectural Conclusions**:
+
+1. **80% of eager decode latency is host Python/PyTorch dispatch (`48–62 ms` eager -> `10.0–13.4 ms` CUDAGraph)**. Replacing individual PyTorch custom ops with Python `ctypes` -> `libhip_direct.so` inside eager mode adds ~12 µs/op (`ctypes` FFI cost), which raises eager decode ITL (`47.97 -> 55.57 ms` at c=1) unless wrapped by graph/plan replay.
+2. **Capturing direct `.hsaco` kernels inside `FULL_AND_PIECEWISE` CUDAGraph (`wired_hsaco_cg`) eliminates Python/`ctypes` dispatch completely**, improving **c=1 warmup TTFT (`512.1 -> 187.6 ms`)**, **c=1 p99 ITL jitter (`14.40 -> 10.59 ms`, -26.5%)**, **c=4 mean TTFT (`703.3 -> 648.0 ms`, -7.9%, +8.5% prefill tok/s)**, **c=4 aggregate decode throughput (`212.4 -> 216.6 tok/s`, +2.0%)**, and **Host RSS (`9,640 -> 9,426 MiB`, -214 MiB)**. `VLLM_RDNA_DIRECT_STATS=1` confirmed all 8 wired op families executed identically across both TP ranks (`95,610 gemv_i8`, `23,670 gemv_f16`, `64,720 fused_add_rms_norm`, `24,270 gated_rms_norm`, `16,989 gemma_rms_norm`, `8,093 mrope_forward`, `2,160 gemm_w8a8_i8`, `960 moe_w4a8_gemm`).
+3. **True ROCm-less `HSA`/`KFD` ITL path**: Track 2 (`hsa`) running interleaved inside PyTorch eager suffers mandatory HIP-stream <-> AQL-queue synchronization (`66.70 ms` c=1 ITL), whereas compiling/recording the whole decode step in C (`hsa_direct_plan_replay`) drops the 40-layer kernel sequence from `4.27 ms` (`ctypes`) to `2.18 ms` (beating `torch_eager` `2.47 ms` by `11.7%`). Unlocking sub-`2 ms` whole-step decode **without any HIP/CUDAGraph runtime** therefore requires either a native C/Rust whole-step loop (e.g., `vllm-rs` / C++ runner) or wrapping FlashAttention + GDN + RCCL into `.hsaco` so PyTorch never interleaves mid-step.
+
 ---
 
 ## 5. Low-Level AMD/KFD/HSA/HIP Engineering Findings
@@ -151,7 +202,7 @@ env -i PATH=/usr/bin:/bin rust/target/release/rdna-kfd-bench \
   --bdf 0000:d2:00.0 --hsaco-dir csrc/rocm_less/build/hsaco --iters 1000
 ```
 
-Run Track 1/2 Python verification & 5-way benchmark:
+Run Track 1/2 Python verification, parity, 40-layer AQL decode microbenchmark, and OpenAI serving benchmark:
 
 ```bash
 HIP_VISIBLE_DEVICES=1 PYTHONPATH=/home/chenco_adm/w4a8_runs/rocm_less/vllm_tree \
@@ -160,4 +211,21 @@ HIP_VISIBLE_DEVICES=1 PYTHONPATH=/home/chenco_adm/w4a8_runs/rocm_less/vllm_tree 
   --lib-dir csrc/rocm_less/build/lib \
   --hsaco-dir csrc/rocm_less/build/hsaco \
   --iters 1000
+
+HIP_VISIBLE_DEVICES=1 PYTHONPATH=/home/chenco_adm/w4a8_runs/rocm_less/vllm_tree \
+  python tools/rdna/rocm_less/test_direct_kernels.py \
+  --bdf 0000:d2:00.0 \
+  --lib-dir csrc/rocm_less/build/lib \
+  --hsaco-dir csrc/rocm_less/build/hsaco
+
+HIP_VISIBLE_DEVICES=1 PYTHONPATH=/home/chenco_adm/w4a8_runs/rocm_less/vllm_tree \
+  python tools/rdna/rocm_less/bench_decode_step_aql.py \
+  --bdf 0000:d2:00.0 \
+  --lib-dir csrc/rocm_less/build/lib \
+  --hsaco-dir csrc/rocm_less/build/hsaco
+
+python tools/rdna/rocm_less/bench_serve_rocm_less.py \
+  --host 127.0.0.1 --port 18825 \
+  --model-path /home/chenco_adm/models/Qwen3.6-35B-A3B-GPTQ-Int4 \
+  --input-len 1024 --output-len 128 --concurrencies 1,4 --cards card2,card3
 ```

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+
 import torch
 
 from vllm.platforms import current_platform
@@ -277,11 +279,33 @@ def mrope_forward_rdna2(
         return False
     if not on_rdna2_hip():
         return False
+    cos_c = cos.contiguous()
+    sin_c = sin.contiguous()
+    if os.environ.get("VLLM_RDNA_DIRECT_BACKEND", "off").lower() != "off":
+        from vllm.rdna_direct import try_mrope_forward
+
+        if try_mrope_forward(
+            query,
+            key,
+            cos_c,
+            sin_c,
+            query.shape[0],
+            query.shape[1] // head_size,
+            key.shape[1] // head_size,
+            head_size,
+            rotary_dim,
+            mrope_section[0],
+            mrope_section[1],
+            mrope_section[2],
+            mrope_interleaved,
+            is_neox_style,
+        ):
+            return True
     torch.ops._rocm_C.mrope_forward_rdna2(
         query,
         key,
-        cos.contiguous(),
-        sin.contiguous(),
+        cos_c,
+        sin_c,
         query.shape[0],
         query.shape[1] // head_size,
         key.shape[1] // head_size,
